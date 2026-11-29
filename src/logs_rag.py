@@ -1,11 +1,13 @@
 
-import contextvars  # Genera una variable de contexto
+import contextvars
 import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import sys
 import uuid
+
+from pathlib import Path
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.output_parsers import StrOutputParser
@@ -14,19 +16,23 @@ from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from rag_indexer import cargar_vectorstore, formatear_contexto
+from registro_prompts import RegistroDePrompts
 
 
-"""
-Contextvars: crea una variable de contexto.
+# ==================================================
+# CONTEXTO DE TRAZABILIDAD
+# ==================================================
 
-Permite aislar el identificador de cada consulta,
-incluso cuando existen diferentes tareas o procesos.
-"""
+trace_id_var = contextvars.ContextVar(
+    "trace_id",
+    default=None
+)
 
-trace_id_var = contextvars.ContextVar("trace_id", default=None)
 
+# ==================================================
+# FORMATO JSON DE LOS REGISTROS
+# ==================================================
 
-# Transforma cada evento de log en un objeto JSON de una sola línea
 class JsonFormatter(logging.Formatter):
 
     def format(self, record):
@@ -39,14 +45,16 @@ class JsonFormatter(logging.Formatter):
             "trace_id": trace_id_var.get()
         }
 
-        # Si se envía información adicional (extra_data), la agregamos
         if hasattr(record, "extra_data"):
             payload.update(record.extra_data)
 
         return json.dumps(payload, ensure_ascii=False)
 
 
-# Configuración del logger de NurseFlow
+# ==================================================
+# CONFIGURACION DEL LOGGER
+# ==================================================
+
 logger = logging.getLogger("nurseflow_rag_pipeline")
 logger.setLevel(logging.INFO)
 
@@ -66,8 +74,10 @@ logger.handlers = [handler, archivo_handler]
 logger.propagate = False
 
 
-# Generar una huella digital SHA-256 del texto
-# Permite identificar documentos sin almacenar su contenido original
+# ==================================================
+# GENERAR HUELLA DIGITAL
+# ==================================================
+
 def generar_huella(texto: str) -> str:
 
     return hashlib.sha256(
@@ -75,24 +85,55 @@ def generar_huella(texto: str) -> str:
     ).hexdigest()[:12]
 
 
-"""
-FUNCIONAMIENTO:
+# ==================================================
+# OBTENER PROMPT ACTIVO
+# ==================================================
 
-BaseCallbackHandler permite detectar eventos de LangChain:
-- Cuando comienza la cadena.
-- Cuando comienza la búsqueda de protocolos.
-- Cuando termina la recuperación de documentos.
-- Cuando comienza Gemini.
-- Cuando termina la generación de respuestas.
-"""
+def obtener_prompt_activo():
 
+    registro = RegistroDePrompts()
+
+    version = registro.version_activa(
+        "prompt_nurseflow"
+    )
+
+    if version is None:
+
+        raise RuntimeError(
+            "NurseFlow no puede iniciar la consulta: "
+            "no existe una versión activa del prompt."
+        )
+
+    # Verificar integridad del texto registrado
+    huella_calculada = generar_huella(
+        version["texto"]
+    )
+
+    if huella_calculada != version["huella"]:
+
+        raise RuntimeError(
+            "La huella digital del prompt no coincide. "
+            "Se detiene la consulta por seguridad."
+        )
+
+    return version
+
+
+# ==================================================
+# HANDLER DE TRAZABILIDAD
+# ==================================================
 
 class HandlerDeTrazabilidad(BaseCallbackHandler):
 
-    # 1. Inicio de la cadena principal
+    # Inicio de la cadena principal
     def on_chain_start(
-        self, serialized, inputs, *, run_id,
-        parent_run_id=None, **kwargs
+        self,
+        serialized,
+        inputs,
+        *,
+        run_id,
+        parent_run_id=None,
+        **kwargs
     ):
 
         if parent_run_id is None:
@@ -106,12 +147,16 @@ class HandlerDeTrazabilidad(BaseCallbackHandler):
                 }
             )
 
-
-    # CICLO DE VIDA DEL RETRIEVER
-    # Se ejecuta antes de realizar la búsqueda vectorial
+    # Inicio de búsqueda de protocolos
     def on_retriever_start(
-        self, serialized, query, *, run_id,
-        parent_run_id=None, metadata=None, **kwargs
+        self,
+        serialized,
+        query,
+        *,
+        run_id,
+        parent_run_id=None,
+        metadata=None,
+        **kwargs
     ):
 
         logger.info(
@@ -127,20 +172,21 @@ class HandlerDeTrazabilidad(BaseCallbackHandler):
             }
         )
 
-
-    # Se ejecuta después de recuperar los chunks
+    # Finalización de búsqueda de protocolos
     def on_retriever_end(
-        self, documents, *, run_id,
-        parent_run_id=None, **kwargs
+        self,
+        documents,
+        *,
+        run_id,
+        parent_run_id=None,
+        **kwargs
     ):
 
-        # Generar huellas digitales de los protocolos recuperados
         docs_huellas = [
             generar_huella(d.page_content)
             for d in documents
         ]
 
-        # Identificar las áreas clínicas de los documentos recuperados
         areas_clinicas = [
             d.metadata.get("area", "No especificada")
             for d in documents
@@ -157,12 +203,15 @@ class HandlerDeTrazabilidad(BaseCallbackHandler):
             }
         )
 
-
-    # CICLO DE VIDA DEL MODELO GEMINI
-    # Se ejecuta antes de enviar los mensajes al modelo
+    # Inicio de generación de respuesta
     def on_chat_model_start(
-        self, serialized, messages, *, run_id,
-        parent_run_id=None, **kwargs
+        self,
+        serialized,
+        messages,
+        *,
+        run_id,
+        parent_run_id=None,
+        **kwargs
     ):
 
         logger.info(
@@ -176,14 +225,16 @@ class HandlerDeTrazabilidad(BaseCallbackHandler):
             }
         )
 
-
-    # Se ejecuta cuando termina la generación de respuesta
+    # Finalización de generación
     def on_llm_end(
-        self, response, *, run_id,
-        parent_run_id=None, **kwargs
+        self,
+        response,
+        *,
+        run_id,
+        parent_run_id=None,
+        **kwargs
     ):
 
-        # Obtener el texto generado por Gemini
         texto_salida = response.generations[0][0].text
 
         logger.info(
@@ -197,68 +248,68 @@ class HandlerDeTrazabilidad(BaseCallbackHandler):
         )
 
 
-"""
-Cadena RAG de NurseFlow:
-
-Pregunta del usuario
-        |
-        v
-Retriever (búsqueda de protocolos)
-        |
-        v
-Formatear contexto
-        |
-        v
-Prompt clínico
-        |
-        v
-Gemini
-        |
-        v
-Respuesta final
-"""
-
+# ==================================================
+# EJECUCION DE CONSULTA RAG
+# ==================================================
 
 def ejecutar_consulta(vectorstore, pregunta: str, k: int = 3):
 
-    # Crear identificador único para cada consulta
     token = trace_id_var.set(
         f"nurseflow-{uuid.uuid4().hex[:8]}"
     )
 
     try:
 
-        # Configurar el recuperador de documentos
+        # ------------------------------------------
+        # 1. RECUPERAR PROMPT APROBADO Y ACTIVO
+        # ------------------------------------------
+
+        version_prompt = obtener_prompt_activo()
+
+        texto_prompt = version_prompt["texto"]
+
+        logger.info(
+            "uso_prompt_activo",
+            extra={
+                "extra_data": {
+                    "nombre_prompt": version_prompt["nombre"],
+                    "numero_version": version_prompt["numero_version"],
+                    "huella_prompt": version_prompt["huella"],
+                    "estado_prompt": version_prompt["estado"],
+                    "autor_prompt": version_prompt["autor"]
+                }
+            }
+        )
+
+        print("\n===== PROMPT ACTIVO NURSEFLOW =====")
+
+        print(
+            "Versión:",
+            version_prompt["numero_version"]
+        )
+
+        print(
+            "Huella:",
+            version_prompt["huella"]
+        )
+
+        # ------------------------------------------
+        # 2. CREAR RETRIEVER
+        # ------------------------------------------
+
         retriever = vectorstore.as_retriever(
             search_kwargs={"k": k}
         )
 
-        # Plantilla de instrucciones para NurseFlow
+        # ------------------------------------------
+        # 3. CONSTRUIR PROMPT DINAMICO
+        # ------------------------------------------
+
         prompt = ChatPromptTemplate.from_messages([
 
             (
                 "system",
-                """Eres NurseFlow, un asistente de consulta de
-                protocolos y guías clínicas de enfermería.
-
-                Responde utilizando EXCLUSIVAMENTE la información
-                del contexto recuperado.
-
-                Cita la fuente de cada afirmación con su número
-                entre corchetes, por ejemplo [1], [2].
-
-                Si el contexto no contiene información suficiente
-                para responder, indícalo explícitamente.
-                No inventes procedimientos, diagnósticos,
-                valores clínicos ni recomendaciones.
-
-                Entrega respuestas claras y organizadas,
-                utilizando lenguaje técnico de enfermería
-                fácil de comprender.
-
-                NurseFlow es una herramienta de apoyo a la consulta
-                clínica y no reemplaza la valoración profesional
-                ni los protocolos institucionales vigentes."""
+                texto_prompt
             ),
 
             (
@@ -268,27 +319,25 @@ def ejecutar_consulta(vectorstore, pregunta: str, k: int = 3):
 
         ])
 
-        # Instanciar modelo Gemini
+        # ------------------------------------------
+        # 4. INSTANCIAR GEMINI
+        # ------------------------------------------
+
         modelo = ChatGoogleGenerativeAI(
             model="gemini-3.5-flash-lite"
         )
 
-        # Formatear los fragmentos recuperados
+        # ------------------------------------------
+        # 5. FORMATEAR CONTEXTO RECUPERADO
+        # ------------------------------------------
+
         runnable_contexto = RunnableLambda(
             lambda chunks: formatear_contexto(chunks)[0]
         )
 
-
-        """
-        FLUJO DE EJECUCIÓN:
-
-        1. Recibe la pregunta del usuario.
-        2. Busca los protocolos relacionados en Chroma.
-        3. Formatea los fragmentos recuperados.
-        4. Incorpora el contexto y la pregunta al prompt.
-        5. Envía la información a Gemini.
-        6. Extrae la respuesta generada.
-        """
+        # ------------------------------------------
+        # 6. CONSTRUIR CADENA RAG
+        # ------------------------------------------
 
         cadena = (
 
@@ -303,10 +352,16 @@ def ejecutar_consulta(vectorstore, pregunta: str, k: int = 3):
 
         )
 
-        # Activar el sistema de trazabilidad
+        # ------------------------------------------
+        # 7. ACTIVAR TRAZABILIDAD
+        # ------------------------------------------
+
         handler = HandlerDeTrazabilidad()
 
-        # Ejecutar la consulta
+        # ------------------------------------------
+        # 8. EJECUTAR CONSULTA
+        # ------------------------------------------
+
         resultado = cadena.invoke(
 
             pregunta,
@@ -316,43 +371,89 @@ def ejecutar_consulta(vectorstore, pregunta: str, k: int = 3):
                 "callbacks": [handler],
 
                 "metadata": {
-                    "trace_id": trace_id_var.get()
+
+                    "trace_id": trace_id_var.get(),
+
+                    "prompt_version": version_prompt["numero_version"],
+
+                    "prompt_huella": version_prompt["huella"]
+
                 }
 
             }
 
         )
 
-        # Mostrar la respuesta generada
+        # ------------------------------------------
+        # 9. REGISTRAR RESULTADO
+        # ------------------------------------------
+
         print("\n**** RESPUESTA NURSE FLOW ****")
+
         print(resultado)
+
+        logger.info(
+            "consulta_completada",
+            extra={
+                "extra_data": {
+                    "prompt_version": version_prompt["numero_version"],
+                    "prompt_huella": version_prompt["huella"],
+                    "respuesta_hash": generar_huella(resultado)
+                }
+            }
+        )
 
         return resultado
 
+    except Exception as error:
+
+        logger.error(
+            "consulta_fallida",
+            extra={
+                "extra_data": {
+                    "tipo_error": type(error).__name__,
+                    "motivo": str(error)
+                }
+            }
+        )
+
+        raise
+
     finally:
 
-        # Restablecer el identificador de contexto
         trace_id_var.reset(token)
 
 
-# EJECUCIÓN PRINCIPAL
+# ==================================================
+# EJECUCION PRINCIPAL
+# ==================================================
+
 if __name__ == "__main__":
 
-    # Carpeta de la base de datos vectorial de NurseFlow
-    CARPETA_DB = "vectorstore_nurseflow"
+    # Carpeta principal del proyecto
+    CARPETA_PROYECTO = Path(__file__).resolve().parent.parent
 
-    # Cantidad de fragmentos que recuperará el sistema
+    # Base de datos vectorial
+    CARPETA_DB = CARPETA_PROYECTO / "vectorstore_nurseflow"
+
+    # Cantidad de fragmentos recuperados
     K = 3
 
-    # Cargar base de datos vectorial
-    vs = cargar_vectorstore(CARPETA_DB)
+    print("\n========== NURSE FLOW ==========")
 
-    # CONSULTAS DE EJEMPLO PARA NURSE FLOW
+    print("\nCargando base vectorial...")
+
+    vs = cargar_vectorstore(str(CARPETA_DB))
+
+    # CONSULTAS DE EJEMPLO
 
     # Control de signos vitales
-    pregunta = "¿Cuáles son los valores normales de los signos vitales en adultos?"
+    pregunta = (
+        "¿Cuáles son los valores normales "
+        "de los signos vitales en adultos?"
+    )
 
-    # Lesiones por presión (LPP)
+    # Lesiones por presión
     # pregunta = "¿Qué evalúa la escala de Braden?"
 
     # Prevención de LPP
@@ -364,9 +465,12 @@ if __name__ == "__main__":
     # Signos de infección
     # pregunta = "¿Cuáles son los signos de infección de una herida?"
 
-    # Ejecutar consulta con trazabilidad
+    print("\nEjecutando consulta RAG...")
+
     ejecutar_consulta(
         vs,
         pregunta,
         K
     )
+
+    print("\n========== FIN NURSE FLOW ==========")

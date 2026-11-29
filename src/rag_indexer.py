@@ -185,7 +185,9 @@ def formatear_contexto(chunks_recuperados):
         # Obtener la fuente del protocolo
         fuente = doc.metadata.get("fuente", "desconocida")
 
-        lineas.append(f"[{i}] {doc.page_content}")
+        lineas.append(
+    f"[{i}] Fuente: {fuente}\n{doc.page_content}"
+)
 
         citas[i] = fuente
 

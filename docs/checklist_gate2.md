@@ -1,0 +1,15 @@
+| Requisito | Evidencia/archivo | Estado en el paquete | Pendiente antes de entregar |
+|---|---|---|---|
+| Indexación y recuperación persistidas | `src/rag_indexer.py`, `src/servicio_rag.py`, `vectorstore_nurseflow/` | Implementado con Chroma persistido e inserción incremental por contenido/fuente | Ejecutar en entorno limpio y verificar que el conteo no crezca al repetir indexación |
+| Pipeline de extremo a extremo | `src/servicio_gate2.py`, `src/logs_rag.py` | Probado con recuperador y modelo simulados | Ejecutar una consulta real a Gemini |
+| Citas en la respuesta | `src/servicio_gate2.py`, `test_gate2.py` | Cita adjuntada desde metadatos de documentos limpios; prueba pasa | Comprobar cita y pertinencia contra documento original en corrida real |
+| Métricas de recuperación | `resultados_metricas.json`, `revision_manual.json`, `docs/limites_metricas.md` | Hay métricas propias; desempeño bajo y errores clínicos graves documentados | Ampliar evaluación y corregir factualidad antes de uso clínico |
+| Costo y latencia | `docs/evidencia_latencia_costo.md` | Cuatro mediciones históricas resumidas y anonimizadas | Nueva corrida real; configurar tarifas vigentes si se desea coste estimado |
+| Personalización | `docs/decision_personalizacion.md` | Decisión RAG fundamentada con comparación de RAG/FT/PEFT | Revisar que la matriz siga reflejando el corpus real al ampliar el dataset |
+| Observabilidad y trazabilidad | `src/servicio_gate2.py`, `src/logs_rag.py` | Eventos JSON con `trace_id`, hashes, latencia y tokens | Verificar en ejecución local que todos los eventos de una consulta comparten el ID |
+| Filtro de inyección | `src/servicio_gate2.py` | Filtra `Document.page_content`; bloquea inyección en pregunta; se abstiene sin contexto | Probar corpus institucional real y revisar falsos positivos/negativos |
+| Versionado de prompts | `historial_prompts.json`, `src/registro_prompts.py`, `src/versionado_prompt_langgraph.py` | Versiones y huellas presentes; flujo de aprobación implementado | Ejecutar aprobación/rechazo con LangGraph; el historial previo no identifica nominalmente al aprobador |
+| Supervisión de acción de mayor riesgo | `src/grafo_supervision.py`, `src/agente_clinico_nurseflow.py` | Código conecta `interrupt()` antes de escritura; prueba diseñada | **No verificado aquí:** instalar dependencias y ejecutar test 4; confirmar pausa y reanudación en entorno local |
+| Matriz de riesgos | `src/matriz_riesgos.py`, `docs/matriz_riesgos_nurseflow.md` | Siete riesgos; cada riesgo alto/crítico enlaza control humano | Validar responsables reales de cada control operativo |
+| README/instalación limpia | `README.md`, `verificar_entorno.py` | Actualizado con instalación, indexación, consulta y pruebas | Ejecutar en entorno virtual limpio de la usuaria/evaluador |
+| Privacidad de logs | `src/servicio_gate2.py`, `src/agente_clinico_nurseflow.py` | Logging nuevo solo registra metadatos; archivos antiguos con contenido crudo excluidos | Verificar logs locales con una cadena PII de prueba y revisar backups externos |

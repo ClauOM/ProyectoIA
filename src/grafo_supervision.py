@@ -5,6 +5,19 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import interrupt, Command
 
+from registro_prompts import (
+    RegistroDePrompts,
+    diff_prompts
+)
+
+
+# ==================================================
+# CONECTAR CON EL REGISTRO DE PROMPTS
+# ==================================================
+
+registro = RegistroDePrompts()
+
+
 # ==================================================
 # ESTADO DEL DESPLIEGUE
 # ==================================================
@@ -13,6 +26,8 @@ class EstadoDespliegue(TypedDict):
 
     huella_nueva: str
     aprobado: bool
+    responsable: str
+
 
 # ==================================================
 # NODO 1: PROPONER NUEVA VERSION
@@ -20,12 +35,39 @@ class EstadoDespliegue(TypedDict):
 
 def proponer(estado: EstadoDespliegue):
 
-    print(
-        "\nPropuesta de nueva versión del prompt NurseFlow:",
+    propuesta = registro.obtener_por_huella(
         estado["huella_nueva"]
     )
 
+    if propuesta is None:
+        raise ValueError("No se encontró la versión propuesta.")
+
+    print("\n===== PROPUESTA DE NUEVA VERSION =====")
+
+    print("Sistema: NurseFlow")
+    print("Versión:", propuesta["numero_version"])
+    print("Huella:", propuesta["huella"])
+    print("Estado:", propuesta["estado"])
+    print("Autor:", propuesta["autor"])
+    print("Nota:", propuesta["nota"])
+
+    # Obtener versión actualmente activa
+    anterior = registro.version_activa(
+        propuesta["nombre"]
+    )
+
+    if anterior:
+
+        print("\n===== DIFERENCIAS DEL PROMPT =====")
+
+        for linea in diff_prompts(
+            anterior["texto"],
+            propuesta["texto"]
+        ):
+            print(linea)
+
     return {}
+
 
 # ==================================================
 # NODO 2: SUPERVISION HUMANA
@@ -34,14 +76,22 @@ def proponer(estado: EstadoDespliegue):
 def supervisar(estado: EstadoDespliegue):
 
     decision = interrupt({
+
         "motivo": (
             "Se requiere aprobación humana antes de activar "
             "una nueva versión del prompt clínico de NurseFlow."
         ),
-        "huella_propuesta": estado["huella_nueva"]
+
+        "huella_propuesta": estado["huella_nueva"],
+
+        "responsable": estado["responsable"]
+
     })
 
-    return {"aprobado": decision}
+    return {
+        "aprobado": decision
+    }
+
 
 # ==================================================
 # NODO 3: APLICAR O RECHAZAR
@@ -49,23 +99,49 @@ def supervisar(estado: EstadoDespliegue):
 
 def aplicar(estado: EstadoDespliegue):
 
+    huella = estado["huella_nueva"]
+
+    responsable = estado["responsable"]
+
     if estado["aprobado"]:
 
+        version = registro.activar_version(
+            huella,
+            responsable
+        )
+
+        print("\n===== VERSION APROBADA =====")
+
+        print("Versión:", version["numero_version"])
+        print("Huella:", version["huella"])
+        print("Estado:", version["estado"])
+        print("Aprobada por:", version["aprobado_por"])
+
         print(
-            "\nVERSION APROBADA:",
-            estado["huella_nueva"],
-            "Puede continuar al proceso de despliegue."
+            "\nLa nueva versión puede utilizarse "
+            "en el siguiente paso de despliegue."
         )
 
     else:
 
+        version = registro.rechazar_version(
+            huella,
+            responsable
+        )
+
+        print("\n===== VERSION RECHAZADA =====")
+
+        print("Versión:", version["numero_version"])
+        print("Huella:", version["huella"])
+        print("Estado:", version["estado"])
+
         print(
-            "\nVERSION RECHAZADA:",
-            estado["huella_nueva"],
-            "Se mantiene la versión anterior del prompt."
+            "\nSe conserva la versión anterior "
+            "como versión activa."
         )
 
     return {}
+
 
 # ==================================================
 # CONSTRUIR EL GRAFO
@@ -74,13 +150,19 @@ def aplicar(estado: EstadoDespliegue):
 grafo = StateGraph(EstadoDespliegue)
 
 grafo.add_node("proponer", proponer)
+
 grafo.add_node("supervisar", supervisar)
+
 grafo.add_node("aplicar", aplicar)
 
 grafo.add_edge(START, "proponer")
+
 grafo.add_edge("proponer", "supervisar")
+
 grafo.add_edge("supervisar", "aplicar")
+
 grafo.add_edge("aplicar", END)
+
 
 # ==================================================
 # COMPILAR CON MEMORIA
@@ -90,77 +172,137 @@ app_despliegue = grafo.compile(
     checkpointer=InMemorySaver()
 )
 
-# ==================================================
-# HUELLA OBTENIDA EN EL PASO 1
-# ==================================================
-
-huella = "5e03effc254b"
 
 # ==================================================
-# PRUEBA 1: SOLICITAR APROBACION
+# BUSCAR VERSION PENDIENTE
 # ==================================================
 
-print("\n===== PRUEBA DE APROBACION =====")
+def buscar_version_pendiente():
 
-config = {
-    "configurable": {
-        "thread_id": "nurseflow-aprobacion-1"
-    }
-}
+    pendientes = [
 
-resultado = app_despliegue.invoke(
-    {
-        "huella_nueva": huella,
-        "aprobado": False
-    },
-    config=config
-)
+        v for v in registro.versiones
 
-print("\n1) Resultado al quedar interrumpido:")
-print(resultado)
+        if (
+            v["nombre"] == "prompt_nurseflow"
+            and v["estado"] == "pendiente"
+        )
+    ]
 
-snapshot = app_despliegue.get_state(config)
+    return pendientes[-1] if pendientes else None
 
-print("\n2) Solicitud pendiente de aprobación:")
-print(snapshot.interrupts[0].value)
-
-# Reanudar con aprobación humana
-resultado = app_despliegue.invoke(
-    Command(resume=True),
-    config=config
-)
-
-print("\n3) Resultado después de aprobar:")
-print(resultado)
 
 # ==================================================
-# PRUEBA 2: RECHAZAR UNA NUEVA VERSION
+# EJECUTAR SUPERVISION HUMANA
 # ==================================================
 
-print("\n===== PRUEBA DE RECHAZO =====")
+if __name__ == "__main__":
 
-config2 = {
-    "configurable": {
-        "thread_id": "nurseflow-rechazo-2"
-    }
-}
+    print("\n========== SUPERVISION NURSEFLOW ==========")
 
-resultado = app_despliegue.invoke(
-    {
-        "huella_nueva": huella,
-        "aprobado": False
-    },
-    config=config2
-)
+    propuesta = buscar_version_pendiente()
 
-print("\n4) Solicitud de segunda versión:")
-print(resultado)
+    if propuesta is None:
 
-# Reanudar rechazando la propuesta
-resultado = app_despliegue.invoke(
-    Command(resume=False),
-    config=config2
-)
+        print("\nNo existen versiones pendientes de aprobación.")
 
-print("\n5) Resultado después de rechazar:")
-print(resultado)
+        print("\nVersión actualmente activa:")
+
+        activa = registro.version_activa("prompt_nurseflow")
+
+        if activa:
+            print(
+                "Versión:",
+                activa["numero_version"],
+                "| Huella:",
+                activa["huella"]
+            )
+
+    else:
+
+        print("\nSe encontró una versión pendiente.")
+
+        responsable = input(
+            "\nIngrese el nombre del supervisor responsable: "
+        ).strip()
+
+        if not responsable:
+
+            raise ValueError(
+                "Debe identificar al responsable de la supervisión."
+            )
+
+        config = {
+
+            "configurable": {
+
+                "thread_id": (
+                    "nurseflow-supervision-"
+                    + propuesta["huella"]
+                )
+            }
+        }
+
+        # Solicitar aprobación
+        resultado = app_despliegue.invoke(
+
+            {
+
+                "huella_nueva": propuesta["huella"],
+
+                "aprobado": False,
+
+                "responsable": responsable
+
+            },
+
+            config=config
+        )
+
+        print("\n===== SOLICITUD DE APROBACION =====")
+
+        snapshot = app_despliegue.get_state(config)
+
+        print(snapshot.interrupts[0].value)
+
+        # Recibir decisión humana
+        respuesta = input(
+            "\n¿Desea aprobar esta versión? (s/n): "
+        ).strip().lower()
+
+        if respuesta not in ("s", "n"):
+
+            raise ValueError(
+                "Respuesta inválida. Debe ingresar s o n."
+            )
+
+        decision = respuesta == "s"
+
+        # Reanudar el grafo con la decisión
+        resultado = app_despliegue.invoke(
+
+            Command(resume=decision),
+
+            config=config
+        )
+
+        print("\n===== RESULTADO DEL DESPLIEGUE =====")
+
+        print(resultado)
+
+        print("\n===== ESTADO FINAL DEL HISTORIAL =====")
+
+        for version in registro.versiones:
+
+            if version["nombre"] == "prompt_nurseflow":
+
+                print(
+                    "Versión:",
+                    version["numero_version"],
+                    "| Estado:",
+                    version["estado"],
+                    "| Huella:",
+                    version["huella"]
+                )
+
+    print("\n========== FIN SUPERVISION NURSEFLOW ==========")
