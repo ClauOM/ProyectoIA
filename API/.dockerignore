@@ -1,0 +1,11 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+.DS_Store
+*.pyc
+.env
+cliente_externo.py
+tests
+docs
